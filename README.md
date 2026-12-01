@@ -1,4 +1,4 @@
-# H5P.PlaceOnMap 1.0.65
+# H5P.PlaceOnMap
 
 [English](#english) · [Eesti](#eesti)
 
