@@ -361,14 +361,64 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
     return (s.name && !s.noName) || (s.useImage && s.imgSrc);
   }
 
+  // Polygon area (shoelace), absolute value.
+  function polygonArea(pts) {
+    var s = 0;
+    for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      s += (pts[j].x + pts[i].x) * (pts[j].y - pts[i].y);
+    }
+    return Math.abs(s / 2);
+  }
+
+  // Interior point of a polygon that is farthest from its edges (grid search
+  // over the bounding box, then a finer search around the best cell).
+  // Coordinates in aspect-corrected space; returns [x, y] in image fractions.
+  function interiorPoint(points, aspect) {
+    var poly = points.map(function (q) { return corr(q, aspect); });
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    poly.forEach(function (q) {
+      minX = Math.min(minX, q.x); maxX = Math.max(maxX, q.x);
+      minY = Math.min(minY, q.y); maxY = Math.max(maxY, q.y);
+    });
+    var best = null, bestD = -1;
+    function probe(x, y) {
+      var p = { x: x, y: y };
+      if (!pointInPolygon(p, poly)) { return; }
+      var d = distToPolyline(p, poly, true);
+      if (d > bestD) { bestD = d; best = p; }
+    }
+    var n = 48;
+    var step = Math.max(maxX - minX, maxY - minY) / n;
+    if (!(step > 0)) { return null; }
+    for (var x = minX + step / 2; x < maxX; x += step) {
+      for (var y = minY + step / 2; y < maxY; y += step) { probe(x, y); }
+    }
+    if (!best) { return null; }
+    var cx = best.x, cy = best.y, fine = step / 8;
+    for (var i = -8; i <= 8; i++) {
+      for (var j = -8; j <= 8; j++) { probe(cx + i * fine, cy + j * fine); }
+    }
+    return [best.x, best.y / aspect];
+  }
+
   // Anchor position for a placed label / marker. For a line this is the middle
   // vertex (an actual point on the line), not the centroid of its extent.
-  function markerPos(shape) {
+  // For a polygon: the centroid of its vertices if it lies inside the polygon;
+  // otherwise (e.g. a horseshoe-shaped polygon whose centroid falls into the
+  // object it surrounds) the interior point farthest from its edges.
+  function markerPos(shape, aspect) {
     var pts = shape.points || [];
     if (!pts.length) { return [0.5, 0.5]; }
     if (shape.type === 'line') { return pts[Math.floor(pts.length / 2)]; }
     if (shape.type === 'point') { return pts[0]; }
-    return centroid(pts);
+    var c = centroid(pts);
+    if (pts.length < 3) { return c; }
+    var a = aspect || 1;
+    if (shape._anchor && shape._anchor.a === a) { return shape._anchor.p; }
+    var poly = pts.map(function (q) { return corr(q, a); });
+    var res = pointInPolygon(corr(c, a), poly) ? c : (interiorPoint(pts, a) || c);
+    shape._anchor = { a: a, p: res };
+    return res;
   }
 
   // ---------------------------------------------------------------- content
@@ -861,7 +911,7 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
     var self = this;
     self.removeById(ti, item.id);
     self.clearZone(ti, oi);
-    var c = markerPos(self.tasks[ti].shapes[oi]);
+    var c = markerPos(self.tasks[ti].shapes[oi], self.aspect);
     self.placements[ti].push({
       id: item.id || null, text: item.text, obj: oi, pos: c
     });
@@ -969,13 +1019,42 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
     self.triggerXAPI('interacted');
   };
 
+  // Object for a drop (or for a click in input mode) at pos:
+  // 1) an object the position is actually on - a point or line within its own
+  //    hit area (these lie on top), else the smallest polygon containing the
+  //    position (so a polygon enclosed by another one can always be targeted);
+  // 2) else the polygon whose edge is nearest, within the tolerance band;
+  // object order in the list does not matter.
   PlaceOnMap.prototype.findDropTarget = function (ti, pos) {
     var self = this;
     var shapes = self.tasks[ti].shapes;
     var tol = self.params.behaviour.tolerance / 100;
+    var p = corr(pos, self.aspect);
+    var onLine = -1, onLineD = Infinity;
+    var inPoly = -1, inPolyA = Infinity;
+    var nearEdge = -1, nearEdgeD = Infinity;
     for (var i = 0; i < shapes.length; i++) {
-      if (hitShape(shapes[i], pos, self.aspect, tol)) { return i; }
+      var s = shapes[i];
+      if (!s.points || !s.points.length) { continue; }
+      var pts = s.points.map(function (q) { return corr(q, self.aspect); });
+      if (s.type === 'point' || s.type === 'line') {
+        if (hitShape(s, pos, self.aspect, tol)) {
+          var dl = (s.type === 'point') ? dist(p, pts[0]) : distToPolyline(p, pts, false);
+          if (dl < onLineD) { onLineD = dl; onLine = i; }
+        }
+      }
+      else if (pointInPolygon(p, pts)) {
+        var ar = polygonArea(pts);
+        if (ar < inPolyA) { inPolyA = ar; inPoly = i; }
+      }
+      else {
+        var de = distToPolyline(p, pts, true);
+        if (de <= tol / 2 && de < nearEdgeD) { nearEdgeD = de; nearEdge = i; }
+      }
     }
+    if (onLine >= 0) { return onLine; }
+    if (inPoly >= 0) { return inPoly; }
+    if (nearEdge >= 0) { return nearEdge; }
     var best = -1, bestD = 0.12;
     for (var j = 0; j < shapes.length; j++) {
       var c = centroid(shapes[j].points);
@@ -1006,7 +1085,7 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
     var ti = self.current;
     self.commitInput();
     var existing = self.itemForObj(ti, oi);
-    var c = markerPos(self.tasks[ti].shapes[oi]);
+    var c = markerPos(self.tasks[ti].shapes[oi], self.aspect);
 
     var box = document.createElement('div');
     box.className = 'pom-input-box';
@@ -1152,6 +1231,8 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
   PlaceOnMap.prototype.addPlaced = function (ti, item) {
     var self = this;
     if (!self.labelLayer) { return; }
+    var zoneShape = (item.obj >= 0) ? self.tasks[ti].shapes[item.obj] : null;
+    var ipos = zoneShape ? markerPos(zoneShape, self.aspect) : item.pos;
     var answering = !self.taskChecked(ti);
 
     // Connect mode: a circular marker on the map (the label stays in the tray;
@@ -1164,8 +1245,8 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
           : ' pom-marker-wrong';
       }
       mk.className = 'pom-marker' + mst;
-      mk.style.left = (item.pos[0] * 100) + '%';
-      mk.style.top = (item.pos[1] * 100) + '%';
+      mk.style.left = (ipos[0] * 100) + '%';
+      mk.style.top = (ipos[1] * 100) + '%';
       if (answering) {
         mk.addEventListener('dblclick', function (e) {
           e.preventDefault();
@@ -1202,8 +1283,8 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
       var ib = self.params.behaviour.labelStyle !== 'halo';
       div.className = 'pom-placed pom-placed-img' +
         (ib ? ' pom-img-box' : ' pom-img-halo') + state;
-      div.style.left = (item.pos[0] * 100) + '%';
-      div.style.top = (item.pos[1] * 100) + '%';
+      div.style.left = (ipos[0] * 100) + '%';
+      div.style.top = (ipos[1] * 100) + '%';
       div.style.transform = labelTransform(lshape && lshape.labelPos);
       var pimg = document.createElement('img');
       pimg.src = pd.image;
@@ -1218,8 +1299,8 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
     }
     else {
       div.className = 'pom-placed' + (boxed ? '' : ' pom-placed-halo') + state;
-      div.style.left = (item.pos[0] * 100) + '%';
-      div.style.top = (item.pos[1] * 100) + '%';
+      div.style.left = (ipos[0] * 100) + '%';
+      div.style.top = (ipos[1] * 100) + '%';
       div.style.transform = labelTransform(lshape && lshape.labelPos);
       div.innerHTML = item.text || '';
     }
@@ -1365,7 +1446,7 @@ H5P.PlaceOnMap = (function ($, EventDispatcher) {
       else {
         st.shapes.forEach(function (shape) {
           if (!answerable(shape)) { return; }
-          var c = markerPos(shape);
+          var c = markerPos(shape, self.aspect);
           var div = document.createElement('div');
           div.style.left = (c[0] * 100) + '%';
           div.style.top = (c[1] * 100) + '%';
